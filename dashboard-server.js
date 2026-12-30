@@ -157,6 +157,49 @@ class DashboardServer {
                     isOwner: isOwner
                 };
 
+                // Authorization (fail closed): authentication alone is not
+                // enough. The caller must be a bot owner or an admin of at
+                // least one guild the bot is in (see getUserPermissions /
+                // canAccessGuild). Users with no authorized guild get no
+                // API access at all, even with a validly signed token.
+                const hasAuthorizedGuild = isOwner ||
+                    (Array.isArray(userPermissions) && userPermissions.length > 0);
+                if (!hasAuthorizedGuild) {
+                    return res.status(403).json({ error: 'Forbidden - no authorized guild' });
+                }
+
+                // Guild-scoped routes (/api/guilds/:guildId/*): the caller
+                // must be able to access that specific guild. req.path is
+                // relative to the /api mount point here.
+                const guildMatch = req.path.match(/^\/guilds\/([^/]+)(?:\/|$)/);
+                if (guildMatch && !this.canAccessGuild(req.user, decodeURIComponent(guildMatch[1]))) {
+                    return res.status(403).json({ error: 'Access denied to this guild' });
+                }
+
+                // Global (non-guild) config writes affect every guild, so
+                // they are owner-only: a guild admin must not rewrite the
+                // shared anti-raid/anti-nuke/moderation config.
+                const isGlobalConfigWrite =
+                    (req.method === 'PUT' && req.path === '/mod/config') ||
+                    (req.method === 'PATCH' && req.path === '/config');
+                if (isGlobalConfigWrite && !isOwner) {
+                    return res.status(403).json({ error: 'Forbidden - bot owner only' });
+                }
+
+                // Cross-guild reads that take an optional guildId query
+                // parameter: a supplied guildId must be one the caller can
+                // access, and the unscoped (all-guilds) form is owner-only.
+                if (req.path === '/staff/leaderboard' || /^\/users\/[^/]+\/moderation$/.test(req.path)) {
+                    const queryGuildId = req.query && req.query.guildId;
+                    if (queryGuildId) {
+                        if (!this.canAccessGuild(req.user, String(queryGuildId))) {
+                            return res.status(403).json({ error: 'Access denied to this guild' });
+                        }
+                    } else if (!isOwner) {
+                        return res.status(403).json({ error: 'Forbidden - specify an authorized guildId' });
+                    }
+                }
+
                 next();
             } catch (error) {
                 console.error('Auth error:', error);
@@ -249,6 +292,19 @@ class DashboardServer {
                     headers: { Authorization: `Bearer ${accessToken}` }
                 });
                 const guildsJson = await guildsResp.json();
+
+                // Authorization (fail closed): only issue a dashboard token
+                // to a bot owner or an admin of a guild the bot is in.
+                // Any other Discord account gets no session and no token.
+                const callbackUserId = meJson && meJson.id;
+                const callbackIsOwner = !!callbackUserId &&
+                    (config.ownerIds || []).includes(callbackUserId);
+                const callbackGuilds = callbackUserId
+                    ? await this.getUserPermissions(callbackUserId)
+                    : [];
+                if (!callbackIsOwner && callbackGuilds.length === 0) {
+                    return res.status(403).json({ error: 'Forbidden - no authorized guild' });
+                }
 
                 // Minimal session bootstrap: set session and cookie, then redirect to UI
                 req.session.user = meJson;
@@ -1186,6 +1242,18 @@ class DashboardServer {
                         .map(guild => guild.id);
                 }
                 
+                // Authorization (fail closed): only issue a dashboard token
+                // to a bot owner or an admin of a guild the bot is in.
+                // Admin rights in some unrelated guild (userGuilds above)
+                // are not enough on their own.
+                const callbackIsOwner = (config.ownerIds || []).includes(userData.id);
+                const authorizedGuilds = await this.getUserPermissions(userData.id);
+                if (!callbackIsOwner && authorizedGuilds.length === 0) {
+                    return res.status(403).json({
+                        error: 'Forbidden - no authorized guild'
+                    });
+                }
+
                 // Create cryptographically signed dashboard session token
                 const sessionToken = createSignedToken(userData.id);
 
@@ -1564,12 +1632,20 @@ class DashboardServer {
                     return res.status(401).json({ error: 'Token expired' });
                 }
 
-                // In a real scenario, you'd verify the user has admin permissions
+                // The body token must belong to the authenticated caller,
+                // who already passed /api authorization (bot owner or guild
+                // admin); never vouch for a different user's token.
+                if (!req.user || req.user.id !== userId) {
+                    return res.status(403).json({ error: 'Token does not belong to authenticated user' });
+                }
+
                 res.json({
                     success: true,
                     userId: userId,
                     validUntil: new Date(timestamp + maxAge).toISOString(),
-                    permissions: ['admin', 'staff-view', 'moderation']
+                    permissions: req.user.isOwner
+                        ? ['admin', 'staff-view', 'moderation']
+                        : ['staff-view', 'moderation']
                 });
             } catch (error) {
                 res.status(401).json({ error: 'Invalid token' });
